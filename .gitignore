@@ -1,0 +1,16 @@
+# 虚拟环境
+.venv/
+.venv-1/
+
+
+# Python 缓存
+__pycache__/
+*.py[cod]
+*.egg-info/
+
+# 本地配置（含数据库密码，勿提交）
+.env
+.env.example
+# IDE
+.vscode/
+.idea/
