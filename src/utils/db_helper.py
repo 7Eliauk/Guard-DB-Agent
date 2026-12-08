@@ -21,7 +21,8 @@ def get_connection(db_name: str):
             user=os.getenv("MYSQL_USER"),
             password=os.getenv("MYSQL_PASSWORD"),
             database=db_name,
-            connect_timeout=5
+            connect_timeout=5,
+            use_pure=True,  # C 扩展在当前环境会抛 RuntimeError 掩盖真实错误，改用纯 Python 实现
         )
         return conn, None
     except Error as e:
