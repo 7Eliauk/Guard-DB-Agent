@@ -4,22 +4,24 @@ MCP Server 通过 stdio 子进程启动；其工具定义（JSON Schema）在运
 LangChain `bind_tools` 可识别的函数定义，工具调用则由 MCP 客户端真正执行。
 """
 import asyncio
+import operator
 import os
 import sys
 from pathlib import Path
-from typing import Any, Callable
+from typing import Annotated, Any, Callable
 
 from dotenv import load_dotenv
 from langchain_core.messages import AIMessage, HumanMessage, SystemMessage, ToolMessage
 from langchain_core.runnables import RunnableConfig
 from langchain_core.runnables.config import var_child_runnable_config
 from langchain_openai import ChatOpenAI
+from langgraph.checkpoint.sqlite.aio import AsyncSqliteSaver
 from langgraph.graph import START, MessagesState, StateGraph
 from langgraph.prebuilt import tools_condition
 from langgraph.types import Command, interrupt
 from mcp import ClientSession
 from mcp.client.stdio import StdioServerParameters, stdio_client
-from langgraph.checkpoint.sqlite import SqliteSaver
+from src.agent.guardrails import WRITE_TOOLS, check_tool_call, operation_fingerprint
 from src.agent.prompts import SYSTEM_PROMPT
 from src.mcp_servers.mysql_server import SENSITIVE_TOOLS
 
@@ -68,6 +70,12 @@ def message_text(message: Any) -> str:
     return str(content)
 
 
+class AgentState(MessagesState):
+    """在消息之外记录已成功执行过的写操作指纹，用于幂等防重。"""
+
+    executed_fingerprints: Annotated[list[str], operator.add]
+
+
 class Agent:
     """同步门面：每次 run 内部启动一次 MCP 会话并执行 LangGraph。"""
 
@@ -87,8 +95,9 @@ class Agent:
             cwd=str(PROJECT_ROOT),
             env={**os.environ},
         )
-        # 状态持久化：以 thread_id 为键保存每个会话的 messages，支持多轮记忆
-        self.checkpointer = SqliteSaver("agent.db")
+        # 状态持久化：每次 _invoke 内打开 AsyncSqliteSaver，数据落盘到 agent.db，
+        # thread_id 作为会话键，支持多轮记忆和跨进程恢复
+        self.checkpoint_path = "agent.db"
     #启动对话 审批卡片
     def start(self, user_query: str, thread_id: str = "default") -> dict:
         """执行一轮对话，返回 {"status": "done", "answer": ...}
@@ -126,43 +135,71 @@ class Agent:
                     [mcp_tool_to_bindable(tool) for tool in mcp_tools]
                 )
 
-                graph = self._build_graph(llm_with_tools, session)
-                # checkpointer 通过 thread_id 区分会话，并自动读写历史消息
-                config = {
+                graph_config = {
                     "configurable": {"thread_id": thread_id},
                     "recursion_limit": 20,
                 }
-                if approved is None:
-                    # 新一轮对话：首轮注入系统提示，后续续接该 thread 的历史消息
-                    snapshot = await graph.aget_state(config)
-                    new_messages = []
-                    if not snapshot.values.get("messages"):
-                        new_messages.append(SystemMessage(content=self.system_prompt))
-                    new_messages.append(HumanMessage(content=user_query))
-                    result = await graph.ainvoke({"messages": new_messages}, config=config)
-                else:
-                    # approved有值说明已经点了批准或拒绝，控制指令command返回approved值给node2的interrupt(card)让图继续往下跑
-                    result = await graph.ainvoke(Command(resume=approved), config=config)
+                # SqliteSaver 只有同步实现，图走 ainvoke，必须用异步版 AsyncSqliteSaver
+                async with AsyncSqliteSaver.from_conn_string(
+                    self.checkpoint_path
+                ) as checkpointer:
+                    graph = self._build_graph(llm_with_tools, session, checkpointer)
+                    if approved is None:
+                        # 新一轮对话：首轮注入系统提示，后续续接该 thread 的历史消息
+                        snapshot = await graph.aget_state(graph_config)
+                        new_messages = []
+                        if not snapshot.values.get("messages"):
+                            new_messages.append(SystemMessage(content=self.system_prompt))
+                        new_messages.append(HumanMessage(content=user_query))
+                        result = await graph.ainvoke(
+                            {"messages": new_messages}, config=graph_config
+                        )
+                    else:
+                        # approved有值说明已经点了批准或拒绝，控制指令command返回approved值给node2的interrupt(card)让图继续往下跑
+                        result = await graph.ainvoke(
+                            Command(resume=approved), config=graph_config
+                        )
 
         #如果返回结果里面还有interrupt说明还存在敏感操作再次触发中断逻辑，若没有则返回结果
         if result.get("__interrupt__"):
             return {"status": "interrupted", "card": result["__interrupt__"][0].value}
         return {"status": "done", "answer": message_text(result["messages"][-1])}
 
-    def _build_graph(self, llm_with_tools: Any, session: ClientSession):
+    def _build_graph(self, llm_with_tools: Any, session: ClientSession, checkpointer: Any):
         async def agent_node(state: MessagesState):
             """Node 1：模型决定输出文本或 tool_calls。"""
             response: AIMessage = await llm_with_tools.ainvoke(state["messages"])
             return {"messages": [response]}
 
-        async def tools_node(state: MessagesState, config: RunnableConfig):
-            """Node 2：解析 tool_calls，通过 stdio MCP 会话真正执行并回填 ToolMessage。"""
+        async def tools_node(state: AgentState, config: RunnableConfig):
+            """Node 2：先物理熔断 + 幂等检查 + 敏感审批，再通过 MCP 真正执行工具。"""
             last = state["messages"][-1]
-            # 敏感工具审批：执行前先 interrupt 抛出审批卡片，批准后才继续。
-            # interrupt 恢复时会从本节点开头重新执行，所以必须先中断、后执行任何工具。
-            sensitive_calls = [
-                call for call in last.tool_calls if call["name"] in SENSITIVE_TOOLS
-            ]
+            executed = set(state.get("executed_fingerprints") or [])
+            # interrupt 恢复时会从本节点开头重新执行，所以必须把所有检查放在执行之前
+            #三个筐：blocked装被安全规则拦截的工具请求；duplicate装因为重复而被跳过的工具请求；pending装通过安检准备去审批的请求
+            blocked: dict[str, str] = {}
+            duplicate: dict[str, str] = {}
+            pending: list[tuple[Any, str | None]] = []
+            for call in last.tool_calls:
+                args = call.get("args") or {}
+                # 1. 物理熔断：命中则放进blocked筐里，continue直接不执行
+                reason = check_tool_call(call["name"], args)
+                if reason:
+                    blocked[call["id"]] = reason
+                    continue
+                # 2. 幂等检查：如果是写操作跟据名字和参数生成MD5指纹，已成功执行过则塞进duplicated并跳过，都没有触发则塞进appending准备审批
+                fingerprint = (
+                    operation_fingerprint(call["name"], args)
+                    if call["name"] in WRITE_TOOLS
+                    else None
+                )
+                if fingerprint and fingerprint in executed:
+                    duplicate[call["id"]] = fingerprint
+                    continue
+                pending.append((call, fingerprint))
+
+            # 3. 敏感工具审批：只针对通过熔断和幂等检查的调用
+            sensitive_calls = [call for call, _ in pending if call["name"] in SENSITIVE_TOOLS]
             approved = True
             if sensitive_calls:
                 card = {
@@ -186,31 +223,48 @@ class Agent:
                     var_child_runnable_config.reset(token)
             #跟据返回的approved值来判断rejected_ids是空集合还是调id
             rejected_ids = set() if approved else {call["id"] for call in sensitive_calls}
+            pending_fingerprints = {call["id"]: fp for call, fp in pending}
 
             tool_messages = []
+            new_fingerprints = []
             for call in last.tool_calls:
-                if call["id"] in rejected_ids:
+                call_id = call["id"]
+                if call_id in blocked:
+                    content = f"[安全拦截] {blocked[call_id]}"
+                elif call_id in duplicate:
+                    content = (
+                        "[幂等跳过] 相同操作此前已成功执行"
+                        f"（指纹 {duplicate[call_id][:12]}），本次不重复执行"
+                    )
+                elif call_id in rejected_ids:
                     content = f"[已拒绝] 用户未批准执行 {call['name']}，操作已取消"
                 else:
                     try:
                         result = await session.call_tool(call["name"], call.get("args") or {})
                         content = format_tool_result(result)
+                        is_error = getattr(result, "is_error", None) or getattr(
+                            result, "isError", False
+                        )
+                        fingerprint = pending_fingerprints.get(call_id)
+                        if fingerprint and not is_error:
+                            # 执行成功后才记录指纹，失败的操作允许重试
+                            new_fingerprints.append(fingerprint)
                     except Exception as exc:  # 工具不存在、连接中断等
                         content = f"[工具调用异常] {type(exc).__name__}: {exc}"
                 tool_messages.append(
                     ToolMessage(
                         content=content,
-                        tool_call_id=call["id"],
+                        tool_call_id=call_id,
                         name=call["name"],
                     )
                 )
-            return {"messages": tool_messages}
+            return {"messages": tool_messages, "executed_fingerprints": new_fingerprints}
 
-        builder = StateGraph(MessagesState)
+        builder = StateGraph(AgentState)
         builder.add_node("agent", agent_node)
         builder.add_node("tools", tools_node)
         builder.add_edge(START, "agent")
         # 条件边：有 tool_calls 走 tools，否则直接结束
         builder.add_conditional_edges("agent", tools_condition)
         builder.add_edge("tools", "agent")
-        return builder.compile(checkpointer=self.checkpointer)
+        return builder.compile(checkpointer=checkpointer)
