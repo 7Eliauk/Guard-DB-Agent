@@ -1,4 +1,6 @@
 import json
+from datetime import date, datetime
+from decimal import Decimal
 from typing import List, Any
 from dotenv import load_dotenv
 from fastmcp import FastMCP
@@ -16,6 +18,25 @@ SENSITIVE_TOOLS = {
 }
 
 
+def _json_default(obj):
+    """json.dumps 的兜底序列化器：把 MySQL 驱动返回的非原生 JSON 类型转成可序列化值，
+    避免 datetime / Decimal / bytes 等导致整个工具调用以“序列化错误”失败。"""
+    if isinstance(obj, (datetime, date)):
+        return obj.isoformat()
+    if isinstance(obj, Decimal):
+        # 转字符串保留精度；需要数值时由调用方 float() 即可
+        return str(obj)
+    if isinstance(obj, (bytes, bytearray)):
+        try:
+            return obj.decode("utf-8")
+        except UnicodeDecodeError:
+            return obj.hex()
+    if isinstance(obj, set):
+        return list(obj)
+    # 兜底：其它不可序列化对象转字符串，不让单条脏数据拖垮整个查询
+    return str(obj)
+
+
 @mcp.tool(
     description="列出指定数据库下全部表。参数 db：目标数据库名称，例如 app、guarddb。返回包含表名列表的结构化结果，仅读取元数据，不会修改任何数据。成功返回 status=success，rows 为表名字符串数组，count 为表数量；失败返回 status=error 和对应的错误类型与消息。数据库名仅允许合法标识符。"
 )
@@ -25,7 +46,7 @@ def list_tables(db: str):
             "status": "error",
             "error_type": "invalid_identifier",
             "message": "数据库名称非法"
-        }, ensure_ascii=False)
+        }, ensure_ascii=False, default=_json_default)
 
     conn, err = get_connection(db)
     if err is not None:
@@ -33,7 +54,7 @@ def list_tables(db: str):
             "status": "error",
             "error_type": "connect_failed",
             "message": err
-        }, ensure_ascii=False)
+        }, ensure_ascii=False, default=_json_default)
 
     cur = None
     try:
@@ -44,20 +65,20 @@ def list_tables(db: str):
                 "status": "error",
                 "error_type": "unsafe_sql",
                 "message": "禁止执行写操作类 SQL"
-            }, ensure_ascii=False)
+            }, ensure_ascii=False, default=_json_default)
         cur.execute(sql)
         tables = [row[0] for row in cur.fetchall()]
         return json.dumps({
             "status": "success",
             "rows": tables,
             "count": len(tables)
-        }, ensure_ascii=False)
+        }, ensure_ascii=False, default=_json_default)
     except Error as e:
         return json.dumps({
             "status": "error",
             "error_type": "query_failed",
             "message": str(e)
-        }, ensure_ascii=False)
+        }, ensure_ascii=False, default=_json_default)
     finally:
         if cur is not None:
             cur.close()
@@ -73,7 +94,7 @@ def describe_table(db: str, table: str):
             "status": "error",
             "error_type": "invalid_identifier",
             "message": "库名或表名非法"
-        }, ensure_ascii=False)
+        }, ensure_ascii=False, default=_json_default)
 
     conn, err = get_connection(db)
     if err is not None:
@@ -81,7 +102,7 @@ def describe_table(db: str, table: str):
             "status": "error",
             "error_type": "connect_failed",
             "message": err
-        }, ensure_ascii=False)
+        }, ensure_ascii=False, default=_json_default)
 
     cur = None
     try:
@@ -92,7 +113,7 @@ def describe_table(db: str, table: str):
                 "status": "error",
                 "error_type": "unsafe_sql",
                 "message": "禁止执行写操作类 SQL"
-            }, ensure_ascii=False)
+            }, ensure_ascii=False, default=_json_default)
         cur.execute(sql)
         cols = []
         for row in cur.fetchall():
@@ -108,7 +129,7 @@ def describe_table(db: str, table: str):
             "status": "success",
             "rows": cols,
             "count": len(cols)
-        }, ensure_ascii=False)
+        }, ensure_ascii=False, default=_json_default)
     except Error as e:
         msg = str(e)
         err_type = "table_not_found" if "doesn't exist" in msg else "query_failed"
@@ -116,7 +137,7 @@ def describe_table(db: str, table: str):
             "status": "error",
             "error_type": err_type,
             "message": msg
-        }, ensure_ascii=False)
+        }, ensure_ascii=False, default=_json_default)
     finally:
         if cur is not None:
             cur.close()
@@ -134,19 +155,19 @@ def query_data(db: str, table: str, where_template: str = "", params: List[Any] 
             "status": "error",
             "error_type": "invalid_identifier",
             "message": "库名或表名非法"
-        }, ensure_ascii=False)
+        }, ensure_ascii=False, default=_json_default)
     if not validate_where_template(where_template):
         return json.dumps({
             "status": "error",
             "error_type": "invalid_where_template",
             "message": "where_template 仅允许简单条件（如 role = %s），禁止子查询、注释、分号"
-        }, ensure_ascii=False)
+        }, ensure_ascii=False, default=_json_default)
     if where_template.count("%s") != len(params):
         return json.dumps({
             "status": "error",
             "error_type": "invalid_params",
             "message": "params 数量必须与 where_template 中 %s 占位符数量一致"
-        }, ensure_ascii=False)
+        }, ensure_ascii=False, default=_json_default)
 
     conn, err = get_connection(db)
     if err is not None:
@@ -154,7 +175,7 @@ def query_data(db: str, table: str, where_template: str = "", params: List[Any] 
             "status": "error",
             "error_type": "connect_failed",
             "message": err
-        }, ensure_ascii=False)
+        }, ensure_ascii=False, default=_json_default)
 
     cur = None
     try:
@@ -171,7 +192,7 @@ def query_data(db: str, table: str, where_template: str = "", params: List[Any] 
                 "status": "error",
                 "error_type": "unsafe_sql",
                 "message": "检测到危险 SQL，禁止执行"
-            }, ensure_ascii=False)
+            }, ensure_ascii=False, default=_json_default)
 
         cur.execute(sql, bind_params)
         rows = cur.fetchall()
@@ -179,7 +200,7 @@ def query_data(db: str, table: str, where_template: str = "", params: List[Any] 
             "status": "success",
             "rows": rows,
             "count": len(rows)
-        }, ensure_ascii=False)
+        }, ensure_ascii=False, default=_json_default)
     except Error as e:
         msg = str(e)
         err_type = "table_not_found" if "doesn't exist" in msg else "query_failed"
@@ -187,7 +208,7 @@ def query_data(db: str, table: str, where_template: str = "", params: List[Any] 
             "status": "error",
             "error_type": err_type,
             "message": msg
-        }, ensure_ascii=False)
+        }, ensure_ascii=False, default=_json_default)
     finally:
         if cur is not None:
             cur.close()
@@ -205,25 +226,25 @@ def preview_delete(db: str, table: str, where_template: str, params: List[Any] =
             "status": "error",
             "error_type": "invalid_identifier",
             "message": "库名或表名非法"
-        }, ensure_ascii=False)
+        }, ensure_ascii=False, default=_json_default)
     if not where_template.strip():
         return json.dumps({
             "status": "error",
             "error_type": "missing_where",
             "message": "必须提供 where_template，防止误删全表"
-        }, ensure_ascii=False)
+        }, ensure_ascii=False, default=_json_default)
     if not validate_where_template(where_template):
         return json.dumps({
             "status": "error",
             "error_type": "invalid_where_template",
             "message": "where_template 仅允许简单条件，禁止子查询、注释、分号"
-        }, ensure_ascii=False)
+        }, ensure_ascii=False, default=_json_default)
     if where_template.count("%s") != len(params):
         return json.dumps({
             "status": "error",
             "error_type": "invalid_params",
             "message": "params 数量必须与 where_template 中 %s 占位符数量一致"
-        }, ensure_ascii=False)
+        }, ensure_ascii=False, default=_json_default)
 
     conn, err = get_connection(db)
     if err is not None:
@@ -231,7 +252,7 @@ def preview_delete(db: str, table: str, where_template: str, params: List[Any] =
             "status": "error",
             "error_type": "connect_failed",
             "message": err
-        }, ensure_ascii=False)
+        }, ensure_ascii=False, default=_json_default)
 
     cur = None
     try:
@@ -242,14 +263,14 @@ def preview_delete(db: str, table: str, where_template: str, params: List[Any] =
                 "status": "error",
                 "error_type": "unsafe_sql",
                 "message": "检测到危险 SQL，禁止执行"
-            }, ensure_ascii=False)
+            }, ensure_ascii=False, default=_json_default)
         cur.execute(sql, params)
         row = cur.fetchone()
         count = row[0] if row else 0
         return json.dumps({
             "status": "success",
             "affected_rows": count
-        }, ensure_ascii=False)
+        }, ensure_ascii=False, default=_json_default)
     except Error as e:
         msg = str(e)
         err_type = "table_not_found" if "doesn't exist" in msg else "query_failed"
@@ -257,7 +278,7 @@ def preview_delete(db: str, table: str, where_template: str, params: List[Any] =
             "status": "error",
             "error_type": err_type,
             "message": msg
-        }, ensure_ascii=False)
+        }, ensure_ascii=False, default=_json_default)
     finally:
         if cur is not None:
             cur.close()
@@ -275,25 +296,25 @@ def execute_delete(db: str, table: str, where_template: str, params: List[Any] =
             "status": "error",
             "error_type": "invalid_identifier",
             "message": "库名或表名非法"
-        }, ensure_ascii=False)
+        }, ensure_ascii=False, default=_json_default)
     if not where_template.strip():
         return json.dumps({
             "status": "error",
             "error_type": "missing_where",
             "message": "必须提供 where_template，防止误删全表"
-        }, ensure_ascii=False)
+        }, ensure_ascii=False, default=_json_default)
     if not validate_where_template(where_template):
         return json.dumps({
             "status": "error",
             "error_type": "invalid_where_template",
             "message": "where_template 仅允许简单条件，禁止子查询、注释、分号"
-        }, ensure_ascii=False)
+        }, ensure_ascii=False, default=_json_default)
     if where_template.count("%s") != len(params):
         return json.dumps({
             "status": "error",
             "error_type": "invalid_params",
             "message": "params 数量必须与 where_template 中 %s 占位符数量一致"
-        }, ensure_ascii=False)
+        }, ensure_ascii=False, default=_json_default)
 
     conn, err = get_connection(db)
     if err is not None:
@@ -301,7 +322,7 @@ def execute_delete(db: str, table: str, where_template: str, params: List[Any] =
             "status": "error",
             "error_type": "connect_failed",
             "message": err
-        }, ensure_ascii=False)
+        }, ensure_ascii=False, default=_json_default)
 
     cur = None
     try:
@@ -313,7 +334,7 @@ def execute_delete(db: str, table: str, where_template: str, params: List[Any] =
         return json.dumps({
             "status": "success",
             "affected_rows": affected
-        }, ensure_ascii=False)
+        }, ensure_ascii=False, default=_json_default)
     except Error as e:
         try:
             conn.rollback()
@@ -325,7 +346,7 @@ def execute_delete(db: str, table: str, where_template: str, params: List[Any] =
             "status": "error",
             "error_type": err_type,
             "message": msg
-        }, ensure_ascii=False)
+        }, ensure_ascii=False, default=_json_default)
     finally:
         if cur is not None:
             cur.close()
@@ -343,39 +364,39 @@ def execute_update(db: str, table: str, set_clause: str, where_template: str, pa
             "status": "error",
             "error_type": "invalid_identifier",
             "message": "库名或表名非法"
-        }, ensure_ascii=False)
+        }, ensure_ascii=False, default=_json_default)
     if not set_clause.strip():
         return json.dumps({
             "status": "error",
             "error_type": "missing_set_clause",
             "message": "必须提供 set_clause"
-        }, ensure_ascii=False)
+        }, ensure_ascii=False, default=_json_default)
     if not where_template.strip():
         return json.dumps({
             "status": "error",
             "error_type": "missing_where",
             "message": "必须提供 where_template，防止误更新全表"
-        }, ensure_ascii=False)
+        }, ensure_ascii=False, default=_json_default)
     # SET 子句复用相同的安全模板校验逻辑
     if not validate_where_template(set_clause):
         return json.dumps({
             "status": "error",
             "error_type": "invalid_set_clause",
             "message": "set_clause 仅允许简单赋值（如 col = %s），禁止子查询、注释、分号"
-        }, ensure_ascii=False)
+        }, ensure_ascii=False, default=_json_default)
     if not validate_where_template(where_template):
         return json.dumps({
             "status": "error",
             "error_type": "invalid_where_template",
             "message": "where_template 仅允许简单条件，禁止子查询、注释、分号"
-        }, ensure_ascii=False)
+        }, ensure_ascii=False, default=_json_default)
     placeholders = set_clause.count("%s") + where_template.count("%s")
     if placeholders != len(params):
         return json.dumps({
             "status": "error",
             "error_type": "invalid_params",
             "message": f"params 数量必须与 set_clause + where_template 中 %s 占位符总数一致（期望 {placeholders}，实际 {len(params)}）"
-        }, ensure_ascii=False)
+        }, ensure_ascii=False, default=_json_default)
 
     conn, err = get_connection(db)
     if err is not None:
@@ -383,7 +404,7 @@ def execute_update(db: str, table: str, set_clause: str, where_template: str, pa
             "status": "error",
             "error_type": "connect_failed",
             "message": err
-        }, ensure_ascii=False)
+        }, ensure_ascii=False, default=_json_default)
 
     cur = None
     try:
@@ -395,7 +416,7 @@ def execute_update(db: str, table: str, set_clause: str, where_template: str, pa
         return json.dumps({
             "status": "success",
             "affected_rows": affected
-        }, ensure_ascii=False)
+        }, ensure_ascii=False, default=_json_default)
     except Error as e:
         try:
             conn.rollback()
@@ -407,7 +428,7 @@ def execute_update(db: str, table: str, set_clause: str, where_template: str, pa
             "status": "error",
             "error_type": err_type,
             "message": msg
-        }, ensure_ascii=False)
+        }, ensure_ascii=False, default=_json_default)
     finally:
         if cur is not None:
             cur.close()
@@ -423,7 +444,7 @@ def drop_table(db: str, table: str):
             "status": "error",
             "error_type": "invalid_identifier",
             "message": "库名或表名非法"
-        }, ensure_ascii=False)
+        }, ensure_ascii=False, default=_json_default)
 
     conn, err = get_connection(db)
     if err is not None:
@@ -431,7 +452,7 @@ def drop_table(db: str, table: str):
             "status": "error",
             "error_type": "connect_failed",
             "message": err
-        }, ensure_ascii=False)
+        }, ensure_ascii=False, default=_json_default)
 
     cur = None
     try:
@@ -442,7 +463,7 @@ def drop_table(db: str, table: str):
         return json.dumps({
             "status": "success",
             "message": f"已删除表 {table}"
-        }, ensure_ascii=False)
+        }, ensure_ascii=False, default=_json_default)
     except Error as e:
         msg = str(e)
         err_type = "table_not_found" if "doesn't exist" in msg else "execute_failed"
@@ -450,7 +471,7 @@ def drop_table(db: str, table: str):
             "status": "error",
             "error_type": err_type,
             "message": msg
-        }, ensure_ascii=False)
+        }, ensure_ascii=False, default=_json_default)
     finally:
         if cur is not None:
             cur.close()

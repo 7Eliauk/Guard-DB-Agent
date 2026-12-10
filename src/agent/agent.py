@@ -4,9 +4,11 @@ MCP Server 通过 stdio 子进程启动；其工具定义（JSON Schema）在运
 LangChain `bind_tools` 可识别的函数定义，工具调用则由 MCP 客户端真正执行。
 """
 import asyncio
+import json
 import operator
 import os
 import sys
+from datetime import datetime
 from pathlib import Path
 from typing import Annotated, Any, Callable
 
@@ -51,7 +53,9 @@ def format_tool_result(result: Any) -> str:
         text = getattr(item, "text", None)
         parts.append(text if text is not None else str(item))
     content = "\n".join(parts) if parts else "(空结果)"
-    is_error = getattr(result, "is_error", None) or getattr(result, "isError", False)
+    is_error = getattr(result, "is_error", None)
+    if is_error is None:  # 兼容旧版 MCP SDK 的 isError 字段
+        is_error = getattr(result, "isError", False)
     if is_error:
         content = f"[工具执行出错] {content}"
     return content
@@ -68,6 +72,42 @@ def message_text(message: Any) -> str:
             for block in content
         )
     return str(content)
+
+
+def log_tool_call(call: dict, thread_id: str | None) -> None:
+    """每收到一个 tool_call 打印一行结构化日志。"""
+    record = {
+        "event": "tool_call",
+        "time": datetime.now().isoformat(timespec="seconds"),
+        "thread_id": thread_id,
+        "tool": call["name"],
+        "call_id": call["id"],
+        "risk": SENSITIVE_TOOLS.get(call["name"], "low"),
+        "args": call.get("args") or {},
+    }
+    print(json.dumps(record, ensure_ascii=False, default=str), flush=True)
+
+
+def tool_error_content(
+    error_type: str,
+    tool_name: str,
+    message: str,
+    *,
+    retryable: bool,
+    hint: str,
+) -> str:
+    """把错误封装成结构化 JSON 文本，作为 ToolMessage 内容喂给大模型，而不是直接抛出。"""
+    return json.dumps(
+        {
+            "ok": False,
+            "error_type": error_type,
+            "tool": tool_name,
+            "message": message,
+            "retryable": retryable,
+            "hint": hint,
+        },
+        ensure_ascii=False,
+    )
 
 
 class AgentState(MessagesState):
@@ -98,15 +138,25 @@ class Agent:
         # 状态持久化：每次 _invoke 内打开 AsyncSqliteSaver，数据落盘到 agent.db，
         # thread_id 作为会话键，支持多轮记忆和跨进程恢复
         self.checkpoint_path = "agent.db"
+        # 复用同一个事件循环：LLM 的 httpx 连接、aiosqlite 连接都绑定在建连时的循环上，
+        # 每次 asyncio.run 新建循环会导致后续调用报 "Event loop is closed"
+        self._loop = asyncio.new_event_loop()
+
+    def _run_async(self, coro):
+        """在常驻事件循环上执行协程，保证多次 start/resume 复用同一循环。"""
+        if self._loop.is_closed():
+            self._loop = asyncio.new_event_loop()
+        return self._loop.run_until_complete(coro)
+
     #启动对话 审批卡片
     def start(self, user_query: str, thread_id: str = "default") -> dict:
         """执行一轮对话，返回 {"status": "done", "answer": ...}
         或 {"status": "interrupted", "card": 审批卡片}。"""
-        return asyncio.run(self._invoke(user_query, thread_id))
+        return self._run_async(self._invoke(user_query, thread_id))
 
     def resume(self, thread_id: str, approved: bool) -> dict:
         """按审批结果恢复被 interrupt 暂停的图，返回值同 start()。"""
-        return asyncio.run(self._invoke(None, thread_id, approved=approved))
+        return self._run_async(self._invoke(None, thread_id, approved=approved))
 
     def run(
         self,
@@ -175,6 +225,10 @@ class Agent:
             """Node 2：先物理熔断 + 幂等检查 + 敏感审批，再通过 MCP 真正执行工具。"""
             last = state["messages"][-1]
             executed = set(state.get("executed_fingerprints") or [])
+            # 每当模型要求调用工具，打印一行结构化日志（含工具名、风险、参数、会话）
+            thread_id = (config.get("configurable") or {}).get("thread_id")
+            for call in last.tool_calls:
+                log_tool_call(call, thread_id)
             # interrupt 恢复时会从本节点开头重新执行，所以必须把所有检查放在执行之前
             #三个筐：blocked装被安全规则拦截的工具请求；duplicate装因为重复而被跳过的工具请求；pending装通过安检准备去审批的请求
             blocked: dict[str, str] = {}
@@ -230,27 +284,56 @@ class Agent:
             for call in last.tool_calls:
                 call_id = call["id"]
                 if call_id in blocked:
-                    content = f"[安全拦截] {blocked[call_id]}"
+                    content = tool_error_content(
+                        "guardrail_blocked",
+                        call["name"],
+                        blocked[call_id],
+                        retryable=False,
+                        hint="不要原样重试；请调整参数或目标库，并向用户说明原因",
+                    )
                 elif call_id in duplicate:
-                    content = (
-                        "[幂等跳过] 相同操作此前已成功执行"
-                        f"（指纹 {duplicate[call_id][:12]}），本次不重复执行"
+                    content = tool_error_content(
+                        "duplicate_operation",
+                        call["name"],
+                        f"相同操作此前已成功执行（指纹 {duplicate[call_id][:12]}），本次未重复执行",
+                        retryable=False,
+                        hint="该操作已完成，无需再次执行",
                     )
                 elif call_id in rejected_ids:
-                    content = f"[已拒绝] 用户未批准执行 {call['name']}，操作已取消"
+                    content = tool_error_content(
+                        "user_rejected",
+                        call["name"],
+                        "用户未批准执行该敏感操作，操作已取消",
+                        retryable=False,
+                        hint="除非用户明确要求，否则不要再次发起该操作",
+                    )
                 else:
                     try:
                         result = await session.call_tool(call["name"], call.get("args") or {})
                         content = format_tool_result(result)
-                        is_error = getattr(result, "is_error", None) or getattr(
-                            result, "isError", False
-                        )
+                        is_error = getattr(result, "is_error", None)
+                        if is_error is None:  # 兼容旧版 MCP SDK 的 isError 字段
+                            is_error = getattr(result, "isError", False)
+                        if is_error:
+                            content = tool_error_content(
+                                "tool_error",
+                                call["name"],
+                                content,
+                                retryable=True,
+                                hint="请检查参数、条件或表结构后重试",
+                            )
                         fingerprint = pending_fingerprints.get(call_id)
                         if fingerprint and not is_error:
                             # 执行成功后才记录指纹，失败的操作允许重试
                             new_fingerprints.append(fingerprint)
                     except Exception as exc:  # 工具不存在、连接中断等
-                        content = f"[工具调用异常] {type(exc).__name__}: {exc}"
+                        content = tool_error_content(
+                            "tool_exception",
+                            call["name"],
+                            f"{type(exc).__name__}: {exc}",
+                            retryable=True,
+                            hint="可稍后重试；若持续失败，请检查 MCP Server 与数据库连接",
+                        )
                 tool_messages.append(
                     ToolMessage(
                         content=content,

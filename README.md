@@ -13,3 +13,6 @@ Day3:(1)加入checkpoint状态快照 （`InMemorySaver` 存在进程内存里，
 （3）实现interrupt核心逻辑并编写用户判断交互逻辑。
 用户第一次发问题->approved=None->新建/续上消息；碰到敏感操作->interrupt->返回用户确认->审批卡片->继续执行； 用户审批（传approved值）->approved有值->走else;恢复之后图继续执行也可能再次中断再跑中断流程或者无中断直接返回结果。中断必须从发生在任何副作用之前，agent.py中的164-189行先筛敏感调用interrupt，后面才遍历执行其他节点
 Day4:(1)实现确定性规则，新增文件guardrails.py,做物理熔断：空条件删除/更新，高危操作，生产库操作（2）设计并实现幂等性防重，记录已执行的写操作指纹，重复则跳过，无指纹则生成并在执行后记录
+Day5:（1）补全错误结构化处理传给大模型去纠错（2）加上执行日志
+（3）增加web界面，展示审批卡片，用户可点击审批/拒绝按钮
+问题：报错"EventLoop is closed",解决：在agent.py中Agent类内部维护了一个常驻的EventLoop，保证审批中断后eventloop不关闭，resume时继续存在eventloop

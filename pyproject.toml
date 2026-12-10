@@ -17,6 +17,7 @@ dependencies = [
     "langgraph-checkpoint-sqlite>=3.0",
     "aiosqlite>=0.22",
     "langchain-openai>=1.0",
+    "streamlit>=1.40",
 ]
 
 [project.scripts]
