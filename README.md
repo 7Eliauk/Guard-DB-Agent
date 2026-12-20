@@ -1,18 +1,43 @@
-复盘笔记
-Day1:完成MCPServer相关代码
-（1）在mysql中创建测试guarddb库，表users,notes,orders
-（2）定义工具：list_tables(db)：列出 app 库的所有表
-describe_table(db, table)：返回表结构（列名、类型）
-query_data(db, table, where, limit)：条件查询，默认 limit 50
-（3）验证MCP Server是否正常工作（mcp inspector）
-遇到的问题：测试MCP联通时失败；同时激活了两个环境变量；Error未导入报错；is_safe_read_sql子串匹配问题；
-Day2:完成mcp server中的写操作的工具补充；搭建langgraph Agent骨架
-理解langgraph和ReAct，思考行动观察+节点和边
-Day3:(1)加入checkpoint状态快照 （`InMemorySaver` 存在进程内存里，进程退出即丢失。如果要跨进程/重启保留，换成 SQLite 版本），加入参数thread_id，默认值为default，用于区分不同会话的状态快照,改善消息注入问题，存在thread时不再加系统提示
-（2）加入敏感词前置拦截：模型想直接调用敏感工具时，不交给 tools 节点执行，把拦截说明写回回答，并要求先向用户确认，获得明确确认后再继续
-（3）实现interrupt核心逻辑并编写用户判断交互逻辑。
-用户第一次发问题->approved=None->新建/续上消息；碰到敏感操作->interrupt->返回用户确认->审批卡片->继续执行； 用户审批（传approved值）->approved有值->走else;恢复之后图继续执行也可能再次中断再跑中断流程或者无中断直接返回结果。中断必须从发生在任何副作用之前，agent.py中的164-189行先筛敏感调用interrupt，后面才遍历执行其他节点
-Day4:(1)实现确定性规则，新增文件guardrails.py,做物理熔断：空条件删除/更新，高危操作，生产库操作（2）设计并实现幂等性防重，记录已执行的写操作指纹，重复则跳过，无指纹则生成并在执行后记录
-Day5:（1）补全错误结构化处理传给大模型去纠错（2）加上执行日志
-（3）增加web界面，展示审批卡片，用户可点击审批/拒绝按钮
-问题：报错"EventLoop is closed",解决：在agent.py中Agent类内部维护了一个常驻的EventLoop，保证审批中断后eventloop不关闭，resume时继续存在eventloop
+# GuardDB Agent 🛡️
+
+> 具备纵深安全护栏的数据库自然语言操作智能体（基于 LangGraph + MCP + MySQL）
+
+## 📌 项目简介
+
+GuardDB Agent 是一个面向**高危数据库运维场景**的自主 Agent 项目。
+
+它允许用户通过自然语言查询和修改 MySQL 数据库，但在面对 `DELETE`、`UPDATE`、`DROP TABLE` 等高危写操作时，系统不会盲目信任大模型的输出，而是强制执行**确定性规则熔断 → 幂等指纹校验 → Human-in-the-Loop（人工审批中断）**三层安全防线，确保 Agent 的自主性始终处于可控边界内。
+
+> **定位说明**：日常单次 SQL 操作命令行足够高效，本项目并非替代命令行工具，而是以“可验证、可回滚”的 MySQL 沙盒为载体，验证**生产级高危操作 Agent 必须解决的工程护栏模式**（审批中断、断点恢复、幂等防重、Prompt Injection 防御）。该架构可平滑迁移至运维重启、财务审批等高危场景。
+
+---
+
+## 🧠 系统架构
+
+```mermaid
+flowchart TD
+    U[用户自然语言指令] --> A[LangGraph Agent Node]
+    A -->|只读工具 / 写工具 / 高危工具| T[Tools Node 安检流水线]
+    
+    subgraph 纵深安全防线
+        T --> S1{1. 规则熔断层<br/>check_tool_call}
+        S1 -->|命中危险规则<br/>空WHERE / 1=1 / DROP核心表| B[直接拦截并返回 ToolMessage]
+        S1 -->|通过| S2{2. 幂等校验层<br/>MD5 操作指纹}
+        S2 -->|指纹已存在于<br/>executed_fingerprints| D[幂等跳过，不重复执行]
+        S2 -->|新操作| S3{3. 敏感工具审批<br/>SENSITIVE_TOOLS}
+    end
+
+    S3 -->|高危操作| I[interrupt 中断<br/>生成审批卡片 + 预览影响行数]
+    I -->|等待人工 y/n| R[Command resume 断点恢复]
+    R -->|拒绝| J[记录 rejected_ids，返回已拒绝]
+    R -->|批准| E
+    S3 -->|普通只读| E[通过 stdio 调用 MCP Server]
+    E --> M[(MySQL 数据库)]
+    M --> A
+
+环境准备
+Python 3.11+
+
+本地 MySQL 8.0+（或 Docker 启动）
+
+大模型 API Key（支持 OpenAI 兼容协议，如 DeepSeek / 通义千问 / GLM）
