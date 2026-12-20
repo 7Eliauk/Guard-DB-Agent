@@ -13,25 +13,22 @@ GuardDB Agent 是一个面向**高危数据库运维场景**的自主 Agent 项�
 ---
 
 ## 系统架构
-```mermaid
-flowchart TD
-    U["用户自然语言指令"] --> A["LangGraph Agent Node"]
-    A --> T["Tools Node 安检流水线"]
-    T --> S1["1. 规则熔断层 check_tool_call"]
-    S1 -->|"命中危险规则"| B["直接拦截并返回 ToolMessage"]
-    S1 -->|"通过"| S2["2. 幂等校验层 MD5 操作指纹"]
-    S2 -->|"已执行指纹"| D["幂等跳过"]
-    S2 -->|"新操作"| S3["3. 敏感工具审批"]
-    S3 -->|"高危操作"| I["interrupt 中断审批"]
-    I --> R["Command resume 断点恢复"]
-    R -->|"拒绝"| J["记录 rejected_ids"]
-    R -->|"批准"| E["MCP stdio 调用 MySQL"]
-    S3 -->|"普通只读"| E
-    E --> M[("MySQL 数据库")]
-    M --> A
-```
+用户指令
+  → LangGraph Agent Node
+    → Tools Node 安检
+      → 1. 规则熔断 (check_tool_call)
+        → 命中危险规则 → 拦截并返回
+        → 通过 ↓
+      → 2. 幂等校验 (MD5 指纹)
+        → 已执行 → 跳过
+        → 新操作 ↓
+      → 3. 敏感工具审批
+        → 高危操作 → interrupt 中断 → resume 恢复
+        → 普通只读 ↓
+      → 调用 MySQL
+        → 返回结果
 
-环境准备
+## 环境准备
 Python 3.11+
 
 本地 MySQL 8.0+（或 Docker 启动）
